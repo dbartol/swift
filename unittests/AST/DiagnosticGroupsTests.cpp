@@ -26,9 +26,16 @@ using namespace swift;
 namespace {
 class TestDiagnosticConsumer : public DiagnosticConsumer {
   llvm::function_ref<void(const DiagnosticInfo &)> callback;
+  bool acceptsSuppressed;
 
 public:
-  TestDiagnosticConsumer(decltype(callback) callback) : callback(callback) {}
+  TestDiagnosticConsumer(decltype(callback) callback,
+                         bool acceptsSuppressed = false)
+      : callback(callback), acceptsSuppressed(acceptsSuppressed) {}
+
+  bool acceptsSuppressedDiagnostics() const override {
+    return acceptsSuppressed;
+  }
 
   void handleDiagnostic(SourceManager &SM,
                         const DiagnosticInfo &Info) override {
@@ -42,7 +49,8 @@ struct TestDiagnostic : public Diagnostic {
 
 static void testCase(llvm::function_ref<void(DiagnosticEngine &)> diagnose,
                      llvm::function_ref<void(const DiagnosticInfo &)> callback,
-                     unsigned expectedNumCallbackCalls) {
+                     unsigned expectedNumCallbackCalls,
+                     bool acceptsSuppressed = false) {
   SourceManager sourceMgr;
   DiagnosticEngine diags(sourceMgr);
 
@@ -53,7 +61,7 @@ static void testCase(llvm::function_ref<void(DiagnosticEngine &)> diagnose,
     callback(info);
   };
 
-  TestDiagnosticConsumer consumer(countingCallback);
+  TestDiagnosticConsumer consumer(countingCallback, acceptsSuppressed);
   diags.addConsumer(consumer);
   diagnose(diags);
   diags.removeConsumer(consumer);
@@ -149,6 +157,125 @@ TEST(DiagnosticGroups, OverrideBehaviorLimitations) {
         },
         /*expectedNumCallbackCalls=*/1);
   }
+}
+
+TEST(DiagnosticGroups, AuditRules) {
+  // Nothing is audited by default.
+  {
+    DiagnosticState state;
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::PerformanceHints));
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::HeapAllocation));
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::DeprecatedDeclaration));
+  }
+
+  // A rule targeting a group applies to the group and its subgroups only.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupAuditRule, 4> rules = {
+        WarningGroupAuditRule(true, DiagGroupID::PerformanceHints)};
+    state.setWarningGroupAuditRules(rules);
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::PerformanceHints));
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::HeapAllocation));
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::DeprecatedDeclaration));
+  }
+
+  // The last rule affecting a group wins.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupAuditRule, 4> rules = {
+        WarningGroupAuditRule(true, DiagGroupID::PerformanceHints),
+        WarningGroupAuditRule(false, DiagGroupID::HeapAllocation)};
+    state.setWarningGroupAuditRules(rules);
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::PerformanceHints));
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::ExistentialType));
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::HeapAllocation));
+
+    rules = {WarningGroupAuditRule(false, DiagGroupID::PerformanceHints),
+             WarningGroupAuditRule(true, DiagGroupID::HeapAllocation)};
+    state.setWarningGroupAuditRules(rules);
+    EXPECT_FALSE(state.isWarningGroupAudited(DiagGroupID::PerformanceHints));
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::HeapAllocation));
+  }
+
+  // A rule without a group applies to all groups.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupAuditRule, 4> rules = {
+        WarningGroupAuditRule(true)};
+    state.setWarningGroupAuditRules(rules);
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::DeprecatedDeclaration));
+    EXPECT_TRUE(state.isWarningGroupAudited(DiagGroupID::DynamicExclusivity));
+  }
+}
+
+TEST(DiagnosticGroups, GlobalRulesSkipDefaultIgnoredGroups) {
+  // `DynamicExclusivity` is ignored by default.
+  const auto behaviorOf = [](const DiagnosticState &state, DiagGroupID id) {
+    return state.getWarningGroupBehaviorControlMap().getValue(id);
+  };
+
+  // A global rule does not override default-ignored groups.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupBehaviorRule, 4> rules = {
+        WarningGroupBehaviorRule(WarningGroupBehavior::AsError)};
+    state.setWarningGroupControlRules(rules);
+    EXPECT_EQ(behaviorOf(state, DiagGroupID::DynamicExclusivity),
+              WarningGroupBehavior::Ignored);
+    EXPECT_EQ(behaviorOf(state, DiagGroupID::DeprecatedDeclaration),
+              WarningGroupBehavior::AsError);
+  }
+
+  // A rule explicitly targeting the group does.
+  {
+    DiagnosticState state;
+    llvm::SmallVector<WarningGroupBehaviorRule, 4> rules = {
+        WarningGroupBehaviorRule(WarningGroupBehavior::AsError,
+                                 DiagGroupID::DynamicExclusivity)};
+    state.setWarningGroupControlRules(rules);
+    EXPECT_EQ(behaviorOf(state, DiagGroupID::DynamicExclusivity),
+              WarningGroupBehavior::AsError);
+  }
+}
+
+TEST(DiagnosticGroups, SuppressedWarningsRequireAudit) {
+  // A warning in a default-ignored group is suppressed, and is dropped unless
+  // its group is audited.
+  TestDiagnostic diagnostic(
+      diag::warn_unsupported_module_interface_library_evolution.ID,
+      DiagGroupID::DynamicExclusivity);
+
+  testCase(
+      [&diagnostic](DiagnosticEngine &diags) {
+        diags.diagnose(SourceLoc(), diagnostic);
+      },
+      [](const DiagnosticInfo &info) { FAIL(); },
+      /*expectedNumCallbackCalls=*/0, /*acceptsSuppressed=*/true);
+
+  testCase(
+      [&diagnostic](DiagnosticEngine &diags) {
+        llvm::SmallVector<WarningGroupAuditRule, 4> rules = {
+            WarningGroupAuditRule(true, DiagGroupID::DynamicExclusivity)};
+        diags.setWarningGroupAuditRules(rules);
+        diags.diagnose(SourceLoc(), diagnostic);
+      },
+      [](const DiagnosticInfo &info) {
+        EXPECT_EQ(info.Kind, DiagnosticKind::Warning);
+        EXPECT_TRUE(info.IsSuppressed);
+      },
+      /*expectedNumCallbackCalls=*/1, /*acceptsSuppressed=*/true);
+
+  // Disabling auditing again drops the warning.
+  testCase(
+      [&diagnostic](DiagnosticEngine &diags) {
+        llvm::SmallVector<WarningGroupAuditRule, 4> rules = {
+            WarningGroupAuditRule(true, DiagGroupID::DynamicExclusivity),
+            WarningGroupAuditRule(false, DiagGroupID::DynamicExclusivity)};
+        diags.setWarningGroupAuditRules(rules);
+        diags.diagnose(SourceLoc(), diagnostic);
+      },
+      [](const DiagnosticInfo &info) { FAIL(); },
+      /*expectedNumCallbackCalls=*/0, /*acceptsSuppressed=*/true);
 }
 
 } // end anonymous namespace
