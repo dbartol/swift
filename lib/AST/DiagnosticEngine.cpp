@@ -183,9 +183,8 @@ bool DiagnosticState::isIgnoredDiagnosticGroupTree(DiagGroupID id) const {
   bool anyEnabled = false;
   getDiagGroupInfoByID(id).traverseDepthFirst([&](auto group) {
     anyEnabled |=
-        !warningGroupBehaviorMap.contains(group.id) ||
-        warningGroupBehaviorMap.find(group.id)->second.getBehavior() !=
-            WarningGroupBehavior::Ignored;
+        warningGroupBehaviorMap.getValue(group.id) !=
+        WarningGroupBehavior::Ignored;
   });
   return !anyEnabled;
 }
@@ -655,19 +654,18 @@ void DiagnosticState::setWarningGroupControlRules(
   for (const auto &rule : rules) {
     if (rule.hasGroup()) {
       getDiagGroupInfoByID(rule.getGroup()).traverseDepthFirst([&](auto group) {
-        addWarningGroupControl(group.id, rule.getBehavior());
+        addWarningGroupControl(group.id, rule.getValue());
       });
     } else {
       // A global override for all groups of `-warnings-as-errors` or
       // `-no-warnings-as-errors`.
       for (const auto &groupInfo : diagnosticGroupsInfo) {
         // Does not apply to warnings which are default ignored
-        if (warningGroupBehaviorMap.contains(groupInfo.id) &&
-            warningGroupBehaviorMap.find(groupInfo.id)->second.getBehavior() ==
-                WarningGroupBehavior::Ignored)
+        if (warningGroupBehaviorMap.getValue(groupInfo.id) ==
+            WarningGroupBehavior::Ignored)
           continue;
 
-        addWarningGroupControl(groupInfo.id, rule.getBehavior());
+        addWarningGroupControl(groupInfo.id, rule.getValue());
       }
     }
   }
@@ -1371,9 +1369,9 @@ DiagnosticState::determineUserControlledWarningBehavior(
   // `warningGroupBehaviorMap`.
   std::optional<DiagnosticBehavior> userControlledBehavior;
   SuppressionVector suppressions;
-  if (warningGroupBehaviorMap.contains(diag.getGroupID())) {
-    switch (
-        warningGroupBehaviorMap.find(diag.getGroupID())->second.getBehavior()) {
+  if (auto groupBehavior =
+          warningGroupBehaviorMap.getValue(diag.getGroupID())) {
+    switch (*groupBehavior) {
     case WarningGroupBehavior::AsWarning:
       userControlledBehavior = DiagnosticBehavior::Warning;
       break;
